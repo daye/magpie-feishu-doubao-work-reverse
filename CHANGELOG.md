@@ -2,6 +2,12 @@
 
 只记对使用者有影响的改动，内部重构不写。倒序排列。
 
+## 0.5.1（2026-12-18）
+
+- **修「接入飞书」提示 Cookie 头非法（`Header 'Cookie' has invalid value`）。** 飞书当前 profile 里 `locale` 这类空值 Cookie 解密后只剩 32 字节 host 摘要，旧代码用 `> 32` 判断没把它剥掉，二进制乱码被当成 Cookie 值拼进请求头，fetch 直接拒绝。即使退出飞书读到正确账号也会卡在这一步。现在空值会被正确剥成空串并跳过。
+- **飞书账号不再被旧 profile 顶替。** 飞书按 `aha/users/<hash>` 分账号，以前按票据数量打分，当前账号的 profile 读不到时会静默拿另一个旧账号的凭据去登录。现在优先最近使用的 profile；当前 profile 读不到时，首次登录会弹一次 UAC 用管理员权限建卷影副本（不用退出飞书），已登录会话则回落到保管库，不再拿别的账号顶替。
+- **登录失败提示说人话。** passport 的 `access_token_error`（error_code 31）现在按登录过期上报，不再显示「豆包返回未知错误」；读不到当前飞书账号时直接说明要退出飞书或以管理员身份运行 magpie。
+
 ## 0.5.0（2026-11-28）
 
 - **不用登录，直接从飞书里接。** 新增登录方式「接入飞书里的豆包工作（免登录）」：不弹任何输入框，直接读飞书当前登着的那个豆包工作账号。飞书把豆包工作当内嵌页面跑在自己的 Chromium 里，登录态是一整套 passport SSO 票据（`passport_access_token` + `passport_access_platform=feishu` + `ttwid` + `x-flow-device-id` + `bd_sso_hi3jfd`），不是网页版那对 `sessionid`。这套票据能直接过 `/passport/account/info/v2/` 和 `/alice/user/launch`，实测拿得到 uid、`bot_id`、真实套餐和完整模型菜单。

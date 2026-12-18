@@ -50,6 +50,21 @@ test('没有加密前缀的值按明文返回', () => {
   assert.equal(desktopInternal.decryptValue(Buffer.alloc(32), Buffer.from('plain', 'utf8'), 'doubao.com'), 'plain')
 })
 
+test('空值 Cookie（明文只有 32 字节 host 摘要）剥干净并返回空串', async () => {
+  // 飞书 profile 里的 locale 这类空值 Cookie：加密后明文正好是 32 字节摘要。
+  // 老代码用 plain.length > 32，摘要没被剥掉，二进制被当成 Cookie 值，
+  // 最终让 fetch 报 Header 'Cookie' has invalid value。
+  const { createCipheriv } = await import('node:crypto')
+  const key = Buffer.alloc(32, 7)
+  const nonce = Buffer.alloc(12, 3)
+  const host = '.doubao.com'
+  const plain = createHash('sha256').update(host).digest()
+  const cipher = createCipheriv('aes-256-gcm', key, nonce)
+  const body = Buffer.concat([cipher.update(plain), cipher.final(), cipher.getAuthTag()])
+  const encrypted = Buffer.concat([Buffer.from('v10', 'ascii'), nonce, body])
+  assert.equal(desktopInternal.decryptValue(key, encrypted, host), '')
+})
+
 test('消息归一化保留工具调用与结果', () => {
   const message = protocolInternal.normalizeMessage({
     role: 'assistant',

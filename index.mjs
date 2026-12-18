@@ -114,7 +114,7 @@ export default async function DoubaoPodPlugin(input = {}) {
           label: '接入飞书里的豆包工作（免登录）',
           placeholder: '直接读飞书当前登录的账号，什么都不用填',
           async authorize(_inputs, { signal } = {}) {
-            const session = new FeishuSession({ profile: 'auto' })
+            const session = new FeishuSession({ profile: 'auto' }, { elevateVss: true })
             try {
               await session.ready(signal)
             } catch (cause) {
