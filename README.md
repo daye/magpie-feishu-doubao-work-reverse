@@ -1,4 +1,4 @@
-# magpie-feishu-doubao-work-reverse
+# 本项目基于这个 magpie-feishu-doubao-work-reverse
 
 > **本项目基于 [miaocell/magpie-doubao-work-auth](https://github.com/miaocell/magpie-doubao-work-auth) 发展而来。** 原项目的接口对接、模型菜单解析、多账号凭据管理与全部调试结论，是这个仓库的地基；上游作者与所有贡献者的名单见 [CREDITS.md](CREDITS.md)，本仓库沿用并保留。
 >
