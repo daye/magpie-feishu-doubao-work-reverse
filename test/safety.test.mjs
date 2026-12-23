@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import { DesktopSession } from '../lib/session.mjs'
 import { checkin } from '../lib/checkin.mjs'
 
+// 这组测试只验串行，不等默认的最小间隔
+process.env.DOUBAO_MIN_GAP_MS = '0'
+
 test('exclusive 串行执行，不会并发', async () => {
   const session = new DesktopSession({})
   let running = 0

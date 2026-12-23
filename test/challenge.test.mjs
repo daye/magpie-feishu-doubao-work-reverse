@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DesktopSession } from '../lib/session.mjs'
+import { chat } from '../lib/chat.mjs'
 
 function fakeSession() {
   const s = new DesktopSession({ uid: 'x' })
@@ -8,51 +9,53 @@ function fakeSession() {
   return s
 }
 
-test('noteChallenge 设置 5 分钟冷却并重置探测时间点', () => {
+test('noteChallenge 设置 5 分钟冷却', () => {
   const s = fakeSession()
-  s.lastProbeAt = 12345
   s.noteChallenge()
   assert.ok(s.challengeLeft() > 290_000)
-  assert.equal(s.lastProbeAt, 0)
+  assert.ok(s.challengeLeft() <= 300_000)
 })
 
-test('探测成功（上游放行）提前清除冷却', async () => {
+test('冷却会随时间衰减，到期后可请求', async () => {
   const s = fakeSession()
-  s.noteChallenge()
+  s.noteChallenge(30)
   assert.ok(s.challengeLeft() > 0)
-  const ok = await s.probeChallenge()
-  assert.equal(ok, true)
+  await new Promise((resolve) => setTimeout(resolve, 40))
   assert.equal(s.challengeLeft(), 0)
 })
 
-test('探测仍被 captcha 拦时保留冷却并续期', async () => {
+test('冷却期内 chat 直接本地拒绝，不打上游', async () => {
+  // 之前的探针 /alice/user/launch 在对话仍被风控拦着时照样 200，
+  // 导致每次重试都清冷却、再撞一次 429。现在冷却期内必须完全不出网。
   const s = fakeSession()
+  s.ready = async () => {}
+  s.models = async () => { throw new Error('不该走到取模型') }
+  s.request = async () => { throw new Error('不该发上游请求') }
   s.noteChallenge()
-  s.json = async () => { throw Object.assign(new Error('验证'), { code: 'captcha_required', status: 403 }) }
-  const ok = await s.probeChallenge()
-  assert.equal(ok, false)
-  assert.ok(s.challengeLeft() > 0)
+  const response = await chat(s, new Request('https://www.doubao.com/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'doubao-auto', messages: [{ role: 'user', content: '你好' }] }),
+  }))
+  assert.equal(response.status, 403)
+  const header = response.headers.get('X-Magpie-Refused')
+  assert.ok(header, '应带 X-Magpie-Refused，阻止 magpie 换账号重试')
+  const body = await response.json()
+  assert.equal(body.error.code, 'captcha_required')
+  assert.match(body.error.message, /冷却/)
 })
 
-test('30 秒内不重复探测，避免推后风控解除', async () => {
+test('冷却期内重复调用不会把冷却时间越推越长或提前解除', async () => {
   const s = fakeSession()
-  s.noteChallenge()
-  s.json = async () => { throw Object.assign(new Error('验证'), { code: 'captcha_required', status: 403 }) }
-  let calls = 0
-  const orig = s.json
-  s.json = async () => { calls++; return orig() }
-  await s.probeChallenge() // 第一次探，仍被拦
-  assert.equal(calls, 1)
-  await s.probeChallenge() // 距上次不到 30s，不重探
-  assert.equal(calls, 1)
-})
-
-test('非 captcha 的网络错误不动冷却', async () => {
-  const s = fakeSession()
+  s.ready = async () => {}
+  s.request = async () => { throw new Error('不该发上游请求') }
   s.noteChallenge()
   const before = s.challengeLeft()
-  s.json = async () => { throw new Error('network') }
-  const ok = await s.probeChallenge()
-  assert.equal(ok, false)
-  assert.ok(s.challengeLeft() <= before) // 没有被续期
+  const call = () => chat(s, new Request('https://www.doubao.com/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'doubao-auto', messages: [{ role: 'user', content: '你好' }] }),
+  }))
+  for (let i = 0; i < 3; i++) assert.equal((await call()).status, 403)
+  assert.ok(s.challengeLeft() <= before, '重复被拒不应延长冷却')
 })

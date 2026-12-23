@@ -30,6 +30,25 @@ import { icon } from './lib/icon.mjs'
 
 export const PROVIDER = 'doubao'
 
+/**
+ * 额度轮询的节流参数。
+ *
+ * magpie 开着窗口时可能每分钟调几次 usage；插件每次都打 4 个上游接口的话，
+ * 后台流量本身就会把账号送进风控。缓存 30 秒 + 同一时刻只跑一次，既不掉数据
+ * 新鲜度，也不会把轮询放大成上游请求风暴；整体 12 秒超时避免上游挂住时
+ * magpie 超时（context deadline exceeded）后插件仍留着请求跑 3 分钟。
+ */
+const USAGE_TTL = 30_000
+const USAGE_DEADLINE = 12_000
+
+function withDeadline(promise, ms) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new ProviderError('获取额度超时，稍后会自动重试。', 504, 'usage_timeout')), ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
 /** 校验一个凭据能不能用，顺便拿到 uid / 名字 / bot */
 async function verify(session) {
   await session.ready()
@@ -331,53 +350,18 @@ export default async function DoubaoPodPlugin(input = {}) {
       // ------------------------------------------------------------ 额度
       async usage(getAuth) {
         const session = sessionFor(await getAuth())
-        try {
-          await session.ready()
-        } catch (error) {
-          return { error: String(error?.message || error).slice(0, 300), windows: [], ...(error?.signIn ? { signIn: error.signIn } : {}) }
+        if (session.usageCache && Date.now() - session.usageCache.at < USAGE_TTL) {
+          return session.usageCache.value
         }
-
-        // 两个接口分别取：任一瞬时失败不该让整块额度变成「暂时无法获取」
-        const settle = async (path, body) => {
-          for (let attempt = 0; attempt < 2; attempt++) {
-            try { return await session.json(path, body) }
-            catch (error) {
-              if (error?.signIn) throw error
-              if (attempt === 1) return undefined
-              await new Promise((resolve) => setTimeout(resolve, 400))
-            }
-          }
-          return undefined
-        }
-
-        try {
-          const summary = await settle('/alice/commerce/sale/subscription/quota/summary/', { product_line: 'membership' })
-          if (!summary) {
-            return { error: '额度汇总暂时取不到，稍后会自动重试', windows: [] }
-          }
-          // overview 只提供套餐名，拿不到就用 summary 里的订阅信息兜底
-          const overview = await settle('/alice/commerce/sale/subscription/overview/', { product_line: 'membership' })
-          // 活动赠送卡不在 overview 里，得单独问一次（官方额度页自己也调这个只读接口）。
-          // 免费体验账号唯一有额度的地方往往就是这里，不读的话界面只能显示「暂无额度」。
-          const cards = await settle('/alice/commerce/marketing/card/list/', {
-            status_in: [1, 2, 3, 4],
-            with_limit_status: true,
-          })
-          // 签到状态一并带上：额度卡片上直接能看到今天签没签。
-          // 缓存 10 分钟——签到的变化周期是按天的，没必要每次刷额度都去打一次上游。
-          let checkin = session.checkinCache
-          if (!checkin || Date.now() - (session.checkinAt ?? 0) > 600_000) {
-            try {
-              checkin = readCheckin(await session.json('/alice/ug/campaign/v3/detail/', { campaign_group_code: CAMPAIGN_SCENE }))
-              session.checkinCache = checkin
-              session.checkinAt = Date.now()
-            } catch { /* 签到状态取不到不影响额度 */ }
-          }
-          return normalizeQuota(overview ?? {}, summary, session.name, checkin, cards)
-        } catch (error) {
-          if (!(error instanceof ProviderError)) throw error
-          return { error: error.message, windows: [], ...(error.signIn ? { signIn: error.signIn } : {}) }
-        }
+        if (session.usagePending) return session.usagePending
+        const pending = computeUsage(session).then((value) => {
+          session.usageCache = { at: Date.now(), value }
+          return value
+        }).finally(() => {
+          if (session.usagePending === pending) session.usagePending = undefined
+        })
+        session.usagePending = pending
+        return pending
       },
 
       // ------------------------------------------------------------ 每日签到
@@ -392,7 +376,9 @@ export default async function DoubaoPodPlugin(input = {}) {
       async models(provider, { auth } = {}) {
         if (!auth) return provider.models
         try {
-          const catalog = await sessionFor(auth).models(undefined, true)
+          // 用缓存，不要每次 magpie 问模型都 force 回上游重取。
+          // 模型菜单 10 分钟刷新一次足够；force 会在 UI 每次刷新时打两份上游请求。
+          const catalog = await sessionFor(auth).models()
           return magpieModels(catalog, PROVIDER)
         } catch (error) {
           log('warn', `获取豆包工作模型失败：${error?.message}`)
@@ -401,6 +387,61 @@ export default async function DoubaoPodPlugin(input = {}) {
         }
       },
     },
+  }
+}
+
+/** 额度查询本体：抽出来给缓存/单飞包一层 */
+async function computeUsage(session) {
+  const signal = AbortSignal.timeout(USAGE_DEADLINE)
+  try {
+    await withDeadline(session.ready(signal), USAGE_DEADLINE)
+  } catch (error) {
+    return { error: String(error?.message || error).slice(0, 300), windows: [], ...(error?.signIn ? { signIn: error.signIn } : {}) }
+  }
+
+  // 两个接口分别取：任一瞬时失败不该让整块额度变成「暂时无法获取」
+  const settle = async (path, body) => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { return await session.json(path, body, signal) }
+      catch (error) {
+        if (error?.signIn) throw error
+        if (signal.aborted || attempt === 1) return undefined
+        await new Promise((resolve) => setTimeout(resolve, 400))
+      }
+    }
+    return undefined
+  }
+
+  try {
+    const summary = await settle('/alice/commerce/sale/subscription/quota/summary/', { product_line: 'membership' })
+    if (!summary) {
+      return { error: '额度汇总暂时取不到，稍后会自动重试', windows: [] }
+    }
+    // overview 只提供套餐名，拿不到就用 summary 里的订阅信息兜底
+    const overview = await settle('/alice/commerce/sale/subscription/overview/', { product_line: 'membership' })
+    // 活动赠送卡不在 overview 里，得单独问一次（官方额度页自己也调这个只读接口）。
+    // 免费体验账号唯一有额度的地方往往就是这里，不读的话界面只能显示「暂无额度」。
+    const cards = await settle('/alice/commerce/marketing/card/list/', {
+      status_in: [1, 2, 3, 4],
+      with_limit_status: true,
+    })
+    // 签到状态一并带上：额度卡片上直接能看到今天签没签。
+    // 缓存 10 分钟——签到的变化周期是按天的，没必要每次刷额度都去打一次上游。
+    let checkin = session.checkinCache
+    if (!checkin || Date.now() - (session.checkinAt ?? 0) > 600_000) {
+      try {
+        checkin = readCheckin(await session.json('/alice/ug/campaign/v3/detail/', { campaign_group_code: CAMPAIGN_SCENE }, signal))
+        session.checkinCache = checkin
+        session.checkinAt = Date.now()
+      } catch { /* 签到状态取不到不影响额度 */ }
+    }
+    return normalizeQuota(overview ?? {}, summary, session.name, checkin, cards)
+  } catch (error) {
+    return {
+      error: String(error?.message || error).slice(0, 300),
+      windows: [],
+      ...(error?.signIn ? { signIn: error.signIn } : {}),
+    }
   }
 }
 
